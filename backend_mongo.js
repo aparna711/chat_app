@@ -50,7 +50,35 @@ export async function getUserByEmail(email) {
     const database = await connectToDatabase();
     return await database.collection('users').findOne({ email });
 }
+// Add these functions to your MongoDB operations
+//=======================================================
+export async function getPrivateRoom(roomName) {
+    const database = await connectToDatabase();
+    return await database.collection('rooms').findOne({ 
+        name: roomName,
+        isGroup: false 
+    });
+}
 
+export async function roomExists(roomName) {
+    const database = await connectToDatabase();
+    const room = await database.collection('rooms').findOne({ name: roomName });
+    return !!room;
+}
+
+export async function updateRoomParticipants(roomName, userId) {
+    const database = await connectToDatabase();
+    await database.collection('rooms').updateOne(
+        { name: roomName },
+        { 
+            $addToSet: { participants: userId },
+            $inc: { userCount: 1 },
+            $set: { lastActivity: new Date() }
+        },
+        { upsert: true }
+    );
+}
+//==================================================================================
 export async function login(email, password) {
     const database = await connectToDatabase();
     const user = await database.collection('users').findOne({ email });
@@ -73,14 +101,17 @@ export async function updateUserOnlineStatus(userId, socketId, isOnline, room = 
     );
 }
 
-// Ensure getAllActiveRooms includes the isGroup flag for the frontend
+
+// Update getAllActiveRooms to include admin info
 export async function getAllActiveRooms() {
     const database = await connectToDatabase();
     const rooms = await database.collection('rooms').find({ isActive: true }).toArray();
     return rooms.map(room => ({
         id: room._id,
         name: room.name,
-        isGroup: room.isGroup !== false, // default to true if not specified
+        isGroup: room.isGroup || false,
+        createdBy: room.createdBy,
+        admins: room.admins || [],
         userCount: room.userCount || 0,
         createdAt: room.createdAt
     }));
@@ -96,49 +127,108 @@ export async function removeUserBySocketId(socketId) {
     );
 }
 
-
 export async function saveMessage(data) {
     const db = await connectToDatabase();
     
-    const messageDocument = {
-        room: data.room,
-        senderId: new ObjectId(data.senderId), // Use senderId
-        username: data.username,
-        text: data.text,
-        timestamp: new Date(),
-        isPrivate: data.isPrivate || data.room.includes('_')
-    };
-    
-    // FIX: Use explicit recipientId if provided
-    if (data.recipientId) {
-        messageDocument.recipientId = new ObjectId(data.recipientId);
-    } else if (messageDocument.isPrivate) {
-        // Fallback to extraction only if recipientId not provided
-        const ids = data.room.split('_');
-        const currentUserIdStr = data.senderId.toString();
-        const recipientIdStr = ids[0] === currentUserIdStr ? ids[1] : ids[0];
+    try {
+        console.log('💾 MONGO: saveMessage called with:', {
+            room: data.room,
+            senderId: data.senderId,
+            text: data.text?.substring(0, 50) + '...',
+            username: data.username
+        });
         
-        if (ObjectId.isValid(recipientIdStr)) {
-            messageDocument.recipientId = new ObjectId(recipientIdStr);
+        // ✅ SAFELY CONVERT senderId TO ObjectId
+        let senderIdObject;
+        try {
+            // Check if it's already an ObjectId instance
+            if (data.senderId instanceof ObjectId) {
+                senderIdObject = data.senderId;
+            } 
+            // Check if it's a valid ObjectId string
+            else if (data.senderId && ObjectId.isValid(data.senderId)) {
+                senderIdObject = new ObjectId(data.senderId);
+            } else {
+                console.error('❌ Invalid senderId format:', data.senderId);
+                throw new Error('Invalid senderId format: ' + data.senderId);
+            }
+        } catch (error) {
+            console.error('❌ senderId conversion error:', error);
+            throw error;
         }
+        
+        const isPrivate = data.room.includes('_') || data.isPrivate;
+        
+        const messageDocument = {
+            room: data.room,
+            senderId: senderIdObject,
+            username: data.username || 'Unknown',
+            text: data.text || '',
+            timestamp: new Date(),
+            isPrivate: isPrivate
+        };
+        
+        // ✅ Extract recipient ID for private messages
+        if (isPrivate && data.room.includes('_')) {
+            const ids = data.room.split('_');
+            const currentUserId = senderIdObject.toString();
+            const recipientId = ids.find(id => id !== currentUserId);
+            
+            if (recipientId && ObjectId.isValid(recipientId)) {
+                messageDocument.recipientId = new ObjectId(recipientId);
+                console.log('💾 MONGO: Private message to recipient:', recipientId);
+            }
+        }
+        
+        console.log('💾 MONGO: Inserting document:', {
+            room: messageDocument.room,
+            senderId: messageDocument.senderId.toString(),
+            textLength: messageDocument.text.length,
+            isPrivate: messageDocument.isPrivate
+        });
+        
+        const result = await db.collection('messages').insertOne(messageDocument);
+        
+        const savedMessage = {
+            _id: result.insertedId,
+            senderId: messageDocument.senderId,
+            username: messageDocument.username,
+            text: messageDocument.text,
+            timestamp: messageDocument.timestamp,
+            room: messageDocument.room,
+            isPrivate: messageDocument.isPrivate,
+            recipientId: messageDocument.recipientId
+        };
+        
+        console.log('✅ MONGO: Message saved successfully. ID:', savedMessage._id.toString());
+        return savedMessage;
+        
+    } catch (error) {
+        console.error('❌ MONGO: Error saving message:', error);
+        console.error('❌ MONGO: Error stack:', error.stack);
+        throw error;
     }
-    
-    const result = await db.collection('messages').insertOne(messageDocument);
-    return { ...messageDocument, _id: result.insertedId };
 }
-
-// Example helper for getting messages
 export async function getMessages(roomName) {
     const db = await connectToDatabase();
-    return await db.collection('messages')
-        .find({ room: roomName })
-        .sort({ timestamp: 1 }) // Oldest first
-        .limit(50)             // Limit to last 50 messages
-        .toArray();
+    console.log(`📂 MONGO: Fetching messages for room: "${roomName}"`);
+
+    try {
+        // Direct, exact match query
+        const messages = await db.collection('messages')
+            .find({ room: roomName }) // Simple exact match
+            .sort({ timestamp: 1 })
+            .limit(100)
+            .toArray();
+
+        console.log(`📂 MONGO: Found ${messages.length} messages.`);
+        return messages;
+
+    } catch (error) {
+        console.error('❌ MONGO Error:', error);
+        throw error;
+    }
 }
-
-
-
 export async function getRoomByRoomId(roomId) {
     const db = await connectToDatabase();
     return await db.collection('rooms').findOne({ 
@@ -194,3 +284,4 @@ export const deleteRefreshToken = async (refreshToken) => {
     const db = await connectToDatabase();
     await db.collection('refreshTokens').deleteOne({ refreshToken });
 };
+
